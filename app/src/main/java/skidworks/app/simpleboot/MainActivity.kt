@@ -1,6 +1,9 @@
 package skidworks.app.simpleboot
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
@@ -53,6 +56,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestNotificationPermission()
         setContent {
             SimpleBootTheme {
                 if (hasRoot == true) {
@@ -79,6 +83,12 @@ class MainActivity : ComponentActivity() {
         if (hasRoot != true) checkRoot()
     }
 
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION_REQUEST)
+    }
+
     private fun checkRoot() {
         if (checkingRoot) return
         checkingRoot = true
@@ -97,6 +107,10 @@ class MainActivity : ComponentActivity() {
                 checkingRoot = false
             }
         }
+    }
+
+    private companion object {
+        const val NOTIFICATION_PERMISSION_REQUEST = 1001
     }
 }
 
@@ -126,6 +140,9 @@ private fun AppScreen(resumeCount: Int, bootableImport: BootableImportViewModel)
         }
         isoList = files
         currentMount = mount
+        if (mount != null && mount.ownedGadget) {
+            runCatching { MountGuardService.start(context) }
+        }
     }
 
     val importMessage = bootableImport.message
@@ -143,11 +160,22 @@ private fun AppScreen(resumeCount: Int, bootableImport: BootableImportViewModel)
         coroutineScope.launch {
             val message = try {
                 val (result, mount) = withContext(Dispatchers.IO) {
+                    if (unmounting) MountGuardService.stop(context)
                     val result = if (unmounting) MountController.unmount(context)
                     else MountController.mount(context, iso.path, method, mode, readOnly = readOnly)
                     result to MountController.currentMount(context)
                 }
                 currentMount = mount
+                if (result.success) {
+                    if (unmounting) {
+                        MountGuardService.stop(context)
+                    } else if (mount?.method == MountMethod.CONFIGFS || mount?.method == MountMethod.PIXEL) {
+                        runCatching { MountGuardService.start(context) }
+                    }
+                } else if (unmounting && mount?.ownedGadget == true) {
+                    // The unmount failed and the image is still mounted; keep watching it.
+                    runCatching { MountGuardService.start(context) }
+                }
                 if (result.success && unmounting) "Unmounted ${iso.name}" else result.message
             } finally {
                 operationInProgress = false

@@ -38,6 +38,8 @@
   - `Legacy`: For older Android USB stacks
   - `Loopback`: For direct mount w/o USB gadget (testing or chaining)
 - 🔐 **Root shell integration** using [`libsu`](https://github.com/topjohnwu/libsu)
+- 🧷 **Own USB gadget with UDC exclusivity**, so Android's USB stack cannot take the drive away when the host powers its port (ARM boxes, TVs, consoles)
+- 🛡️ **Foreground guard service** that restores the gadget if Android still unbinds it
 - 🧠 **Complete logging** of all mount/unmount operations (`SimpleBootLogs`)
 - 🌓 **Light/Dark mode** Jetpack Compose UI
 - 🛠️ **Per-ISO selection** of mount method
@@ -106,6 +108,24 @@ Raw BIOS PXE chainloaders such as `.pxe` and `.kpxe` require a PXE environment. 
 3. SimpleBoot sets up the USB gadget using ConfigFS or legacy nodes
 4. It attaches the loop device and configures the gadget as a **bootable CD-ROM**
 5. Your PC sees it as a USB boot drive — boot away!
+
+### A note on cold boot
+
+A real USB stick keeps working when the host powers up with the cable already
+attached. To get the same behaviour from a phone, the Type-C port must stay a
+passive sink (only `Rd`, never `Rp`, never host mode) even across VBUS power
+cycles.
+
+SimpleBoot 3.3 does the app-side half of that on its own — its own gadget, UDC
+exclusivity, a foreground guard, and a best-effort `port_type=sink` hint. The
+kernel-side half (pinning the port to a fixed sink from probe time) is a small
+patch to Qualcomm's PD engine, maintained separately:
+
+- **[android-usbpd-fixed-sink](https://github.com/acd407/android-usbpd-fixed-sink)**
+- Design write-up: [`docs/usb-stick.md`](docs/usb-stick.md)
+
+The app works without the patch; the patch makes cold boot (no replugging)
+reliable.
 
 ---
 

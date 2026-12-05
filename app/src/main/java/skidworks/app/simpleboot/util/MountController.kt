@@ -12,10 +12,17 @@ enum class UsbMode { USB_HDD, CD_ROM }
 object MountController {
     private val configFsRoots = listOf("/config/usb_gadget", "/sys/kernel/config/usb_gadget")
     private const val gadgetName = "simpleboot"
+    private const val functionName = "mass_storage.simpleboot"
+    private const val vendorId = "0x18d1"
+    private const val productId = "0x4e21"
+    private const val maxPower = "500"
+    private const val configAttributes = "0x80"
+    private const val maximumCdRomBytes = 256L * 60 * 75 * 2048
     private const val legacyUsb = "/sys/class/android_usb/android0"
     private const val legacyLun = "$legacyUsb/f_mass_storage/lun"
     private val loopPath = Regex("/dev/(?:block/)?loop[0-9]+")
     private const val bootIdPath = "/proc/sys/kernel/random/boot_id"
+    private const val typecPortType = "/sys/class/typec/port0/port_type"
 
     @Synchronized
     fun mount(
@@ -30,6 +37,10 @@ object MountController {
             return MountResult(false, "CD-ROM is read-only. Select USB HDD for read/write access.")
         }
         if (!File(isoPath).isFile) return MountResult(false, "File does not exist.")
+        if (mode == UsbMode.CD_ROM && method != MountMethod.LOOPBACK &&
+            File(isoPath).length() > maximumCdRomBytes) {
+            return MountResult(false, "CD-ROM mode holds at most 2.2 GiB. Mount this image as USB HDD.")
+        }
         if (lun < 0) return MountResult(false, "Invalid LUN.")
         if (!Shell.getShell().isRoot) return MountResult(false, "Root access is required.")
         val bootId = read(bootIdPath) ?: return MountResult(false, "Could not identify this boot.")
@@ -52,7 +63,8 @@ object MountController {
                     lun = lun.toString(),
                     method = backend,
                     bootId = bootId,
-                    readOnly = readOnly
+                    readOnly = readOnly,
+                    usbMode = mode.name
                 )
                 when (backend) {
                     MountMethod.CONFIGFS, MountMethod.PIXEL -> mountConfigFs(context, state, mode)
@@ -91,85 +103,201 @@ object MountController {
         return if (MountStateStore.clear(context)) null else state
     }
 
+    /**
+     * Cheap health check used by [MountGuardService]. One shell round trip.
+     */
+    @Synchronized
+    fun verify(context: Context): Boolean {
+        val state = MountStateStore.load(context) ?: return false
+        if (state.method != MountMethod.CONFIGFS && state.method != MountMethod.PIXEL) return false
+        if (!state.ownedGadget) return false
+        val gadget = state.gadget ?: return false
+        val config = state.usbConfiguration?.path ?: return false
+        val controller = state.usbConfiguration?.udc?.ifEmpty { null } ?: return false
+        if (!isDirectory(gadget)) return false
+        val function = "$gadget/functions/$functionName"
+        val lun = lunPath(function, state.lun)
+        val bootCheck = state.bootId?.let {
+            "test \"\$(cat $bootIdPath)\" = ${quote(it)} && "
+        }.orEmpty()
+        val script = bootCheck + "test -L ${quote("$config/simpleboot")} && " +
+            "[ -n \"\$(cat ${quote("$lun/file")} 2>/dev/null)\" ] && " +
+            "[ \"\$(cat ${quote("$gadget/UDC")} 2>/dev/null)\" = ${quote(controller)} ] && echo OK"
+        return output(script) == "OK"
+    }
+
+    /**
+     * Rebuilds whatever Android's USB stack removed while the image is mounted.
+     */
+    @Synchronized
+    fun reassert(context: Context): Boolean {
+        if (!Shell.getShell().isRoot) return false
+        var state = MountStateStore.load(context) ?: return false
+        if (state.method != MountMethod.CONFIGFS && state.method != MountMethod.PIXEL) return false
+        if (!state.ownedGadget) return false
+        val currentBoot = read(bootIdPath)
+        if (state.bootId != null && currentBoot != null && currentBoot != state.bootId) {
+            MountStateStore.clear(context)
+            return false
+        }
+        val gadget = state.gadget ?: return false
+        val config = state.usbConfiguration?.path ?: return false
+        val controller = state.usbConfiguration?.udc?.ifEmpty { null } ?: return false
+        val mode = runCatching { UsbMode.valueOf(state.usbMode ?: UsbMode.USB_HDD.name) }
+            .getOrDefault(UsbMode.USB_HDD)
+        val function = "$gadget/functions/$functionName"
+        val lun = lunPath(function, state.lun)
+        return try {
+            if (!isDirectory(gadget)) {
+                state = createGadget(context, state, mode)
+            } else {
+                if (!isDirectory(function)) {
+                    checked("Recreate the mass-storage function", "mkdir ${quote(function)}")
+                }
+                if (!isDirectory(lun)) checked("Recreate the USB LUN", "mkdir ${quote(lun)}")
+                if (read("$lun/file").isNullOrEmpty()) {
+                    checked("Reattach the USB image", write("$lun/file", attachLoop(context, state)))
+                }
+                if (!run("test -L ${quote("$config/simpleboot")}").isSuccess) {
+                    checked("Relink the USB function", "ln -s ${quote(function)} ${quote("$config/simpleboot")}")
+                }
+            }
+            for (other in gadgetDirs()) {
+                if (other == gadget) continue
+                val foreignUdc = read("$other/UDC")
+                if (foreignUdc.isNullOrEmpty()) continue
+                checked("Release Android's USB gadget", write("$other/UDC", ""), "sleep 0.4")
+                state = state.copy(usbConfiguration = state.usbConfiguration?.copy(
+                    victimGadget = other, victimUdc = foreignUdc))
+                save(context, state)
+            }
+            if (read("$gadget/UDC") != controller) {
+                checked("Reconnect SimpleBoot's USB gadget", write("$gadget/UDC", controller))
+            }
+            LogManager.logToFile(context, "[guard] USB gadget restored.")
+            true
+        } catch (failure: MountFailure) {
+            LogManager.logToFile(context, "[guard] restore failed: ${failure.message}")
+            false
+        }
+    }
+
     private fun mountConfigFs(context: Context, state: MountStateStore.MountInfo, mode: UsbMode) {
         run("modprobe libcomposite")
         run("modprobe usb_f_mass_storage")
         if (configFsRoots.none(::isDirectory)) {
             run("mount -t configfs configfs /sys/kernel/config")
         }
-
-        val gadgets = configFsRoots.flatMap(::children).filter { isDirectory("$it/configs") }
-        val bound = gadgets.firstOrNull { !read("$it/UDC").isNullOrEmpty() }
-        val existing = bound ?: gadgets.firstOrNull()
         val root = configFsRoots.firstOrNull(::isDirectory)
             ?: throw MountFailure("ConfigFS is unavailable.")
-        val previousUdc = existing?.let { read("$it/UDC") }
-        if (existing != null && previousUdc == null) {
-            throw MountFailure("Could not read Android's USB controller binding.")
-        }
-        val udc = previousUdc?.ifEmpty { null } ?: output("getprop sys.usb.controller")
-            ?.takeIf { it.isNotEmpty() && isDirectory("/sys/class/udc/$it") }
+        val gadget = "$root/$gadgetName"
+        if (isDirectory(gadget)) throw MountFailure("SimpleBoot's USB gadget already exists.")
+
+        val victim = boundGadget()
+        val victimUdc = victim?.let { read("$it/UDC")?.ifEmpty { null } }
+        val controller = victimUdc
+            ?: output("getprop sys.usb.controller")?.trim()
+                ?.takeIf { it.isNotEmpty() && isDirectory("/sys/class/udc/$it") }
             ?: children("/sys/class/udc").firstOrNull()?.substringAfterLast('/')
             ?: throw MountFailure("No USB device controller found.")
 
-        val gadget = existing ?: "$root/$gadgetName"
-        val ownedGadget = existing == null
-        val function = "$gadget/functions/mass_storage.simpleboot"
-        if (isDirectory(function) || File(existing.orEmpty()).name == gadgetName) {
-            throw MountFailure("SimpleBoot's USB gadget already exists.")
-        }
-        val config = if (ownedGadget) "$gadget/configs/b.1" else {
-            children("$gadget/configs").minByOrNull { it.substringAfterLast('.').toIntOrNull() ?: Int.MAX_VALUE }
-                ?: throw MountFailure("Android's USB gadget has no configuration.")
-        }
-
-        val saved = state.copy(gadget = gadget, ownedGadget = ownedGadget)
+        val config = "$gadget/configs/b.1"
+        val saved = state.copy(
+            gadget = gadget,
+            ownedGadget = true,
+            usbConfiguration = MountStateStore.UsbConfiguration(
+                path = config,
+                udc = controller,
+                vendorId = vendorId,
+                productId = productId,
+                links = emptyMap(),
+                victimGadget = victim,
+                victimUdc = victimUdc
+            )
+        )
         save(context, saved)
-        if (ownedGadget) {
-            checked("Create the USB gadget",
-                "mkdir ${quote(gadget)}",
-                "mkdir ${quote("$gadget/strings/0x409")} ${quote(config)}",
-                write("$gadget/strings/0x409/manufacturer", "SimpleBoot"),
-                write("$gadget/strings/0x409/product", "SimpleBoot USB"),
-                write("$gadget/strings/0x409/serialnumber", "SB${state.mountTime}"))
-        }
-        checked("Create the mass-storage function", "mkdir ${quote(function)}")
+        val active = createGadget(context, saved, mode)
+        detachGadget(victim)
+        bindGadget(active)
+        forceDeviceRole(context)
+    }
 
-        val lun = when {
-            state.lun == "0" && isDirectory("$function/lun") -> "$function/lun"
-            else -> "$function/lun.${state.lun}"
+    /**
+     * A real USB stick is a fixed sink on its Type-C port.  Left as a DRP the
+     * phone races the host for the source role and often wins, so the host
+     * stays a device and never enumerates the drive.  Forcing the port to sink
+     * is best effort: older kernels reject the write while no connection can
+     * be established.
+     */
+    private fun forceDeviceRole(context: Context) {
+        if (!run("test -w ${quote(typecPortType)}").isSuccess) return
+        if (run(write(typecPortType, "sink")).isSuccess) {
+            LogManager.logToFile(context, "[usb] Type-C port forced to sink.")
+        } else {
+            LogManager.logToFile(context, "[usb] Type-C port sink request was rejected; keeping DRP.")
         }
+    }
+
+    private fun restoreDualRole() {
+        if (!run("test -w ${quote(typecPortType)}").isSuccess) return
+        run(write(typecPortType, "dual"))
+    }
+
+    /**
+     * Creates the SimpleBoot gadget with its function, LUN and backing file.
+     * Expects the gadget directory to be absent.
+     */
+    private fun createGadget(
+        context: Context,
+        state: MountStateStore.MountInfo,
+        mode: UsbMode
+    ): MountStateStore.MountInfo {
+        val gadget = state.gadget ?: throw MountFailure("The USB gadget path is missing.")
+        val config = state.usbConfiguration?.path ?: "$gadget/configs/b.1"
+        val function = "$gadget/functions/$functionName"
+        checked("Create the USB gadget",
+            "mkdir ${quote(gadget)}",
+            "mkdir ${quote("$gadget/strings/0x409")} ${quote(config)}",
+            write("$gadget/idVendor", vendorId),
+            write("$gadget/idProduct", productId),
+            write("$gadget/strings/0x409/manufacturer", "SimpleBoot"),
+            write("$gadget/strings/0x409/product", "SimpleBoot USB"),
+            write("$gadget/strings/0x409/serialnumber", "SB${state.mountTime}"),
+            write("$config/MaxPower", maxPower),
+            write("$config/bmAttributes", configAttributes))
+        checked("Create the mass-storage function", "mkdir ${quote(function)}")
+        val lun = lunPath(function, state.lun)
         if (!isDirectory(lun)) checked("Create the USB LUN", "mkdir ${quote(lun)}")
         configureLun(lun, mode, state.readOnly)
         val attached = run(write("$lun/file", state.filePath)).isSuccess
         // The gadget can open a backing file read-only even when ro was set to 0.
         if (!attached || (!state.readOnly && read("$lun/ro") == "1")) {
             if (attached) checked("Release the read-only USB image", write("$lun/file", ""))
-            checked("Attach the image to the USB LUN", write("$lun/file", attachLoop(context, saved)))
+            checked("Attach the image to the USB LUN", write("$lun/file", attachLoop(context, state)))
         }
         verifyLunAccess(lun, state.readOnly)
-        val active = MountStateStore.load(context) ?: throw MountFailure("Mount state is missing.")
-        val snapshot = MountStateStore.UsbConfiguration(
-            path = config,
-            udc = read("$gadget/UDC") ?: throw MountFailure("Could not save the USB controller binding."),
-            vendorId = read("$gadget/idVendor") ?: throw MountFailure("Could not save the USB vendor ID."),
-            productId = read("$gadget/idProduct") ?: throw MountFailure("Could not save the USB product ID."),
-            links = functionLinks(config)
-        )
-        val storageLink = "$config/simpleboot"
-        if (storageLink in snapshot.links) throw MountFailure("The SimpleBoot USB function link already exists.")
-        save(context, active.copy(usbConfiguration = snapshot))
+        checked("Link the USB function", "ln -s ${quote(function)} ${quote("$config/simpleboot")}")
+        val active = MountStateStore.load(context) ?: state
+        val withLinks = active.copy(
+            usbConfiguration = active.usbConfiguration?.copy(links = functionLinks(config)))
+        save(context, withLinks)
+        return withLinks
+    }
 
-        // ConfigFS function instances (including ffs.adb) stay in place.
-        disconnectGadget(gadget)
-        for (link in snapshot.links.keys) {
-            checked("Unlink the Android USB function", "rm ${quote(link)}")
+    private fun detachGadget(victim: String?) {
+        if (victim == null || !isDirectory(victim)) return
+        if (read("$victim/UDC").isNullOrEmpty()) return
+        checked("Detach Android's USB gadget", write("$victim/UDC", ""), "sleep 0.5")
+    }
+
+    private fun bindGadget(state: MountStateStore.MountInfo) {
+        val gadget = state.gadget ?: throw MountFailure("The USB gadget path is missing.")
+        val controller = state.usbConfiguration?.udc?.ifEmpty { null }
+            ?: throw MountFailure("The saved USB controller is missing.")
+        checked("Connect the USB mass-storage gadget", write("$gadget/UDC", controller))
+        if (read("$gadget/UDC") != controller) {
+            throw MountFailure("The USB controller did not accept SimpleBoot's gadget.")
         }
-        checked("Connect the USB mass-storage gadget",
-            write("$gadget/idVendor", "0x18d1"),
-            write("$gadget/idProduct", "0x4e21"),
-            "ln -s ${quote(function)} ${quote(storageLink)}",
-            write("$gadget/UDC", snapshot.udc.ifEmpty { udc }))
     }
 
     private fun mountLegacy(context: Context, state: MountStateStore.MountInfo, mode: UsbMode) {
@@ -226,7 +354,9 @@ object MountController {
     private fun release(context: Context, state: MountStateStore.MountInfo): MountResult {
         return try {
             when (state.method) {
-                MountMethod.CONFIGFS, MountMethod.PIXEL -> releaseConfigFs(context, state)
+                MountMethod.CONFIGFS, MountMethod.PIXEL -> {
+                    if (state.ownedGadget) releaseOwnGadget(state) else releaseConfigFs(context, state)
+                }
                 MountMethod.LEGACY -> releaseLegacy(state)
                 MountMethod.LOOPBACK -> Unit
                 null -> releaseOlderMount(context, state)
@@ -242,6 +372,42 @@ object MountController {
         }
     }
 
+    /**
+     * Removes SimpleBoot's own gadget and hands the USB controller back to Android.
+     */
+    private fun releaseOwnGadget(state: MountStateStore.MountInfo) {
+        val gadget = state.gadget ?: throw MountFailure("The saved USB gadget path is missing.")
+        val function = "$gadget/functions/$functionName"
+        restoreDualRole()
+        if (isDirectory(gadget)) {
+            disconnectGadget(gadget)
+            val lun = lunPath(function, state.lun)
+            if (!read("$lun/file").isNullOrEmpty()) {
+                checked("Release the USB image", write("$lun/file", ""))
+            }
+            checked("Remove the SimpleBoot USB function",
+                "rm -f ${quote("$gadget/configs/b.1/simpleboot")}",
+                removeDirectory(lun, optionalDefault = state.lun == "0"),
+                removeDirectory(function),
+                removeDirectory("$gadget/configs/b.1"),
+                removeDirectory("$gadget/strings/0x409"),
+                removeDirectory(gadget))
+        }
+        restoreVictimGadget(state)
+    }
+
+    private fun restoreVictimGadget(state: MountStateStore.MountInfo) {
+        val config = state.usbConfiguration ?: return
+        val victim = config.victimGadget ?: return
+        val udc = config.victimUdc ?: return
+        if (!isDirectory(victim)) return
+        if (!read("$victim/UDC").isNullOrEmpty()) return
+        checked("Restore Android's USB gadget", write("$victim/UDC", udc))
+    }
+
+    /**
+     * Releases a gadget created by an older SimpleBoot that reused Android's gadget.
+     */
     private fun releaseConfigFs(context: Context, state: MountStateStore.MountInfo) {
         val gadget = state.gadget ?: throw MountFailure("The saved USB gadget path is missing.")
         if (state.ownedGadget && !isDirectory(gadget)) return
@@ -290,9 +456,10 @@ object MountController {
     }
 
     private fun disconnectGadget(gadget: String) {
-        val udc = read("$gadget/UDC") ?: throw MountFailure("Could not read the USB controller binding.")
+        if (!isDirectory(gadget)) return
+        val udc = read("$gadget/UDC") ?: return
         if (udc.isNotEmpty()) {
-            checked("Disconnect the USB gadget", write("$gadget/UDC", ""), "sleep 0.15")
+            checked("Disconnect the USB gadget", write("$gadget/UDC", ""), "sleep 0.35")
         }
     }
 
@@ -400,7 +567,14 @@ object MountController {
         } ?: throw MountFailure("No losetup binary found.")
     }
 
+    private fun gadgetDirs(): List<String> =
+        configFsRoots.flatMap(::children).filter { isDirectory("$it/configs") }
 
+    private fun boundGadget(): String? =
+        gadgetDirs().firstOrNull { !read("$it/UDC").isNullOrEmpty() }
+
+    private fun lunPath(function: String, index: String): String =
+        if (index == "0" && isDirectory("$function/lun")) "$function/lun" else "$function/lun.$index"
 
     private fun children(path: String): List<String> =
         output("ls -1 ${quote(path)}").orEmpty().lines().filter { it.isNotEmpty() }.map { "$path/$it" }

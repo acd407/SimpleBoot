@@ -23,7 +23,8 @@ object MountStateStore {
         val recoverUsb: Boolean = false,
         val readOnly: Boolean = true,
         val legacyCdrom: String? = null,
-        val legacyReadOnly: String? = null
+        val legacyReadOnly: String? = null,
+        val usbMode: String? = null
     )
 
     data class UsbConfiguration(
@@ -31,7 +32,9 @@ object MountStateStore {
         val udc: String,
         val vendorId: String,
         val productId: String,
-        val links: Map<String, String>
+        val links: Map<String, String>,
+        val victimGadget: String? = null,
+        val victimUdc: String? = null
     )
 
     fun save(context: Context, state: MountInfo): Boolean {
@@ -51,6 +54,9 @@ object MountStateStore {
             .putString("usb_vendor_id", config?.vendorId)
             .putString("usb_product_id", config?.productId)
             .putString("usb_function_links", config?.let { JSONObject(it.links).toString() })
+            .putString("victim_gadget", config?.victimGadget)
+            .putString("victim_udc", config?.victimUdc)
+            .putString("usb_mode", state.usbMode)
             .putString("legacy_functions", state.legacyFunctions)
             .putString("legacy_enabled", state.legacyEnabled)
             .putBoolean("recover_usb", state.recoverUsb)
@@ -71,7 +77,9 @@ object MountStateStore {
                 udc = prefs.getString("usb_config_udc", "").orEmpty(),
                 vendorId = prefs.getString("usb_vendor_id", "").orEmpty(),
                 productId = prefs.getString("usb_product_id", "").orEmpty(),
-                links = links.keys().asSequence().associateWith(links::getString)
+                links = links.keys().asSequence().associateWith(links::getString),
+                victimGadget = prefs.getString("victim_gadget", null),
+                victimUdc = prefs.getString("victim_udc", null)
             )
         }
         return MountInfo(
@@ -90,7 +98,8 @@ object MountStateStore {
             recoverUsb = prefs.getBoolean("recover_usb", false),
             readOnly = prefs.getBoolean("read_only", true),
             legacyCdrom = prefs.getString("legacy_cdrom", null),
-            legacyReadOnly = prefs.getString("legacy_read_only", null)
+            legacyReadOnly = prefs.getString("legacy_read_only", null),
+            usbMode = prefs.getString("usb_mode", null)
         )
     }
 
