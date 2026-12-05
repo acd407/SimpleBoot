@@ -122,7 +122,7 @@ kernel-side half (pinning the port to a fixed sink from probe time) is a small
 patch to Qualcomm's PD engine, maintained separately:
 
 - **[android-usbpd-fixed-sink](https://github.com/acd407/android-usbpd-fixed-sink)**
-- Design write-up: [`docs/usb-stick.md`](docs/usb-stick.md)
+- Design write-up: [docs/usb-stick.md](https://github.com/acd407/android-usbpd-fixed-sink/blob/main/docs/usb-stick.md)
 
 The app works without the patch; the patch makes cold boot (no replugging)
 reliable.
