@@ -51,7 +51,6 @@ import skidworks.app.simpleboot.util.UsbMode
 class MainActivity : ComponentActivity() {
     private var hasRoot by mutableStateOf<Boolean?>(null)
     private var checkingRoot by mutableStateOf(false)
-    private var rootMessage by mutableStateOf<String?>(null)
     private var resumeCount by mutableIntStateOf(0)
     private val bootableImport by viewModels<BootableImportViewModel>()
 
@@ -63,14 +62,13 @@ class MainActivity : ComponentActivity() {
                 if (hasRoot == true) {
                     AppScreen(resumeCount, bootableImport)
                 } else {
-                    LaunchedEffect(Unit) { requestRoot() }
                     Scaffold(topBar = { SimpleBootTopBar() }) { padding ->
                         SetupPrompt(
-                            title = if (checkingRoot) "Requesting root access…" else "Root access required",
-                            message = rootMessage ?: "SimpleBoot needs superuser access. Tap the button below and allow the request from Magisk (or your root manager).",
-                            action = "Request root access",
+                            title = if (checkingRoot) "Checking root access…" else "Root access required",
+                            message = "Grant SimpleBoot superuser access in your root manager.",
+                            action = "Retry root access",
                             enabled = !checkingRoot,
-                            onClick = ::requestRoot,
+                            onClick = ::checkRoot,
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -91,45 +89,23 @@ class MainActivity : ComponentActivity() {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION_REQUEST)
     }
 
-    /**
-     * Explicitly asks the root manager for superuser access by running a real
-     * command.  Merely opening a shell is not enough on every setup: Magisk
-     * shows its prompt on the first `su` execution, which is also the flow
-     * users expect when the app is installed for the first time.
-     */
-    private fun requestRoot() {
-        if (checkingRoot || hasRoot == true) return
+    private fun checkRoot() {
+        if (checkingRoot) return
         checkingRoot = true
         lifecycleScope.launch {
-            val granted = withContext(Dispatchers.IO) {
-                try {
-                    Shell.cmd("id").exec()
-                    Shell.getShell().isRoot
-                } catch (exception: Exception) {
-                    LogManager.logToFile(this@MainActivity, "Root request failed: ${exception.message}")
-                    false
+            try {
+                hasRoot = withContext(Dispatchers.IO) {
+                    try {
+                        Shell.getCachedShell()?.takeUnless { it.isRoot }?.close()
+                        Shell.getShell().isRoot
+                    } catch (exception: Exception) {
+                        LogManager.logToFile(this@MainActivity, "Root check failed: ${exception.message}")
+                        false
+                    }
                 }
+            } finally {
+                checkingRoot = false
             }
-            checkingRoot = false
-            hasRoot = granted
-            rootMessage = if (granted) null else
-                "Root was not granted. If Magisk did not prompt, open Magisk → Superuser and enable SimpleBoot, then tap the button again."
-        }
-    }
-
-    private fun checkRoot() {
-        if (checkingRoot || hasRoot == true) return
-        lifecycleScope.launch {
-            val granted = withContext(Dispatchers.IO) {
-                try {
-                    Shell.getCachedShell()?.takeUnless { it.isRoot }?.close()
-                    Shell.getShell().isRoot
-                } catch (exception: Exception) {
-                    LogManager.logToFile(this@MainActivity, "Root check failed: ${exception.message}")
-                    false
-                }
-            }
-            if (granted) hasRoot = true
         }
     }
 
