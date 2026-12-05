@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Usb
@@ -148,7 +149,9 @@ internal fun ImageLibrary(
     onUsbModeChange: (UsbMode) -> Unit,
     onImageClick: (IsoFile) -> Unit,
     modifier: Modifier = Modifier,
-    importing: Boolean = false
+    importing: Boolean = false,
+    onRefresh: () -> Unit = {},
+    refreshing: Boolean = false
 ) {
     val missingMount = mounted?.takeUnless { mount -> images.any { it.path == mount.filePath } }
     val visibleImages = if (missingMount == null) images else {
@@ -165,11 +168,23 @@ internal fun ImageLibrary(
             }
             item { MountStatus(mounted, busy, importing) }
             item {
-                Text(
-                    text = "Available Images",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(top = 8.dp, bottom = 2.dp).semantics { heading() }
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Available Images",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() }
+                    )
+                    IconButton(onClick = onRefresh, enabled = !busy && !refreshing) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            contentDescription = "Refresh image list"
+                        )
+                    }
+                }
             }
             if (visibleImages.isEmpty()) {
                 item {

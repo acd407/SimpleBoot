@@ -51,6 +51,7 @@ import skidworks.app.simpleboot.util.UsbMode
 class MainActivity : ComponentActivity() {
     private var hasRoot by mutableStateOf<Boolean?>(null)
     private var checkingRoot by mutableStateOf(false)
+    private var rootMessage by mutableStateOf<String?>(null)
     private var resumeCount by mutableIntStateOf(0)
     private val bootableImport by viewModels<BootableImportViewModel>()
 
@@ -62,13 +63,14 @@ class MainActivity : ComponentActivity() {
                 if (hasRoot == true) {
                     AppScreen(resumeCount, bootableImport)
                 } else {
+                    LaunchedEffect(Unit) { requestRoot() }
                     Scaffold(topBar = { SimpleBootTopBar() }) { padding ->
                         SetupPrompt(
-                            title = if (checkingRoot) "Checking root access…" else "Root access required",
-                            message = "Grant SimpleBoot superuser access in your root manager.",
-                            action = "Retry root access",
+                            title = if (checkingRoot) "Requesting root access…" else "Root access required",
+                            message = rootMessage ?: "SimpleBoot needs superuser access. Tap the button below and allow the request from Magisk (or your root manager).",
+                            action = "Request root access",
                             enabled = !checkingRoot,
-                            onClick = ::checkRoot,
+                            onClick = ::requestRoot,
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -89,23 +91,45 @@ class MainActivity : ComponentActivity() {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION_REQUEST)
     }
 
-    private fun checkRoot() {
-        if (checkingRoot) return
+    /**
+     * Explicitly asks the root manager for superuser access by running a real
+     * command.  Merely opening a shell is not enough on every setup: Magisk
+     * shows its prompt on the first `su` execution, which is also the flow
+     * users expect when the app is installed for the first time.
+     */
+    private fun requestRoot() {
+        if (checkingRoot || hasRoot == true) return
         checkingRoot = true
         lifecycleScope.launch {
-            try {
-                hasRoot = withContext(Dispatchers.IO) {
-                    try {
-                        Shell.getCachedShell()?.takeUnless { it.isRoot }?.close()
-                        Shell.getShell().isRoot
-                    } catch (exception: Exception) {
-                        LogManager.logToFile(this@MainActivity, "Root check failed: ${exception.message}")
-                        false
-                    }
+            val granted = withContext(Dispatchers.IO) {
+                try {
+                    Shell.cmd("id").exec()
+                    Shell.getShell().isRoot
+                } catch (exception: Exception) {
+                    LogManager.logToFile(this@MainActivity, "Root request failed: ${exception.message}")
+                    false
                 }
-            } finally {
-                checkingRoot = false
             }
+            checkingRoot = false
+            hasRoot = granted
+            rootMessage = if (granted) null else
+                "Root was not granted. If Magisk did not prompt, open Magisk → Superuser and enable SimpleBoot, then tap the button again."
+        }
+    }
+
+    private fun checkRoot() {
+        if (checkingRoot || hasRoot == true) return
+        lifecycleScope.launch {
+            val granted = withContext(Dispatchers.IO) {
+                try {
+                    Shell.getCachedShell()?.takeUnless { it.isRoot }?.close()
+                    Shell.getShell().isRoot
+                } catch (exception: Exception) {
+                    LogManager.logToFile(this@MainActivity, "Root check failed: ${exception.message}")
+                    false
+                }
+            }
+            if (granted) hasRoot = true
         }
     }
 
@@ -129,6 +153,7 @@ private fun AppScreen(resumeCount: Int, bootableImport: BootableImportViewModel)
     var showCredits by rememberSaveable { mutableStateOf(false) }
     var bootableSource by rememberSaveable { mutableStateOf<BootableSource?>(null) }
     var operationInProgress by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     val busy = operationInProgress || bootableImport.importing
 
     LaunchedEffect(resumeCount, busy) {
@@ -150,6 +175,28 @@ private fun AppScreen(resumeCount: Int, bootableImport: BootableImportViewModel)
         if (importMessage != null) {
             bootableImport.clearMessage()
             coroutineScope.launch { snackbarHostState.showSnackbar(importMessage) }
+        }
+    }
+
+    fun refreshIsoList() {
+        if (refreshing || busy) return
+        refreshing = true
+        coroutineScope.launch {
+            val files = withContext(Dispatchers.IO) {
+                runCatching {
+                    StorageManager.ensureDirectories()
+                    StorageManager.getIsoFileList()
+                }.getOrNull()
+            }
+            refreshing = false
+            if (files == null) {
+                snackbarHostState.showSnackbar("Could not read the image directory")
+            } else {
+                isoList = files
+                snackbarHostState.showSnackbar(
+                    if (files.isEmpty()) "No images found" else "Found ${files.size} image(s)"
+                )
+            }
         }
     }
 
@@ -222,6 +269,8 @@ private fun AppScreen(resumeCount: Int, bootableImport: BootableImportViewModel)
                 onMethodChange = { selectedMethod = it },
                 onUsbModeChange = { selectedUsbMode = it },
                 onImageClick = { selectedIso = it },
+                onRefresh = ::refreshIsoList,
+                refreshing = refreshing,
                 modifier = Modifier.padding(padding)
             )
         } else {
