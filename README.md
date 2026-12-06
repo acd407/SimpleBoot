@@ -129,6 +129,26 @@ reliable.
 
 ---
 
+## ⌨️ Command line
+
+The app ships a headless `CliActivity` that reuses the same mount logic as the
+UI, so CLI and GUI mounts share state and cannot fight each other. It is
+guarded by `android.permission.DUMP`, which only root and the shell uid hold.
+
+`scripts/simpleboot-cli.sh` wraps it:
+
+```sh
+sudo -n sh simpleboot-cli.sh mount /sdcard/SimpleBootISOs/foo.iso cdrom
+sudo -n sh simpleboot-cli.sh mount /sdcard/SimpleBootISOs/foo.img hdd rw
+sudo -n sh simpleboot-cli.sh status
+sudo -n sh simpleboot-cli.sh unmount
+```
+
+Options: `mount <image> [hdd|cdrom] [ro|rw]` (defaults `hdd ro`). Results are
+printed as JSON and also written to `/data/local/tmp/simpleboot-cli/result.json`.
+
+---
+
 ## 📦 Mount Methods Explained
 
 | Method     | Description                                                                 |
