@@ -156,7 +156,17 @@ object MountController {
                 }
                 if (!isDirectory(lun)) checked("Recreate the USB LUN", "mkdir ${quote(lun)}")
                 if (read("$lun/file").isNullOrEmpty()) {
-                    checked("Reattach the USB image", write("$lun/file", attachLoop(context, state)))
+                    // f_mass_storage can back directly on the image; the loop
+                    // fallback is only for kernels/hosts that cannot open it.
+                    if (run(write("$lun/file", state.filePath)).isSuccess) {
+                        LogManager.logToFile(context, "[guard] reattached the image directly")
+                    } else {
+                        checked("Reattach the USB image", write("$lun/file", attachLoop(context, state)))
+                    }
+                    // The host may have cached a zero capacity while the LUN was
+                    // empty; a rebind makes it re-read the medium.
+                    run(write("$gadget/UDC", ""))
+                    run(write("$gadget/UDC", controller))
                 }
                 if (!run("test -L ${quote("$config/simpleboot")}").isSuccess) {
                     checked("Relink the USB function", "ln -s ${quote(function)} ${quote("$config/simpleboot")}")
@@ -562,7 +572,7 @@ object MountController {
 
     private fun findLosetup(): String {
         return listOf("losetup", "toybox losetup", "busybox losetup").firstOrNull {
-            val result = run("$it -h")
+            val result = run("$it --help")
             (result.out + result.err).any { line -> line.contains("usage:", ignoreCase = true) }
         } ?: throw MountFailure("No losetup binary found.")
     }
